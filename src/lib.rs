@@ -45,6 +45,28 @@
 //! # }
 //! ```
 //!
+//! A minimal runnable example (uses a temporary directory):
+//!
+//! ```rust,no_run
+//! use knowledge_vault::{KnowledgeVault, PlaceholderEmbedder, EmbeddingProvider};
+//!
+//! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+//! let dir = tempfile::tempdir()?;
+//! let db_path = dir.path().join("test.db");
+//! let vault = KnowledgeVault::open(&db_path, 8)?;
+//!
+//! // Store a document
+//! let doc_id = vault.add_document("notes/hello.md", "# Hello\nWorld content here.", "markdown")?;
+//! assert!(!doc_id.is_empty());
+//!
+//! // Generate an embedding and search
+//! let embedder = PlaceholderEmbedder::new(8);
+//! let query = embedder.embed("hello world").await?;
+//! let results = vault.search(&query, 5)?;
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! ## Document Storage
 //!
 //! Documents are stored with the following metadata:
