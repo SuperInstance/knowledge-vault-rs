@@ -32,3 +32,128 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy -- -D warnings
+
+  # Restored 2026-12-26.
+  #
+  # Commit be5cac8 ("world-class polish ... add GitHub Actions CI") replaced
+  # this workflow wholesale instead of extending it, and silently dropped the
+  # nightly lane, the MSRV job and the aggregate gate below. Those are gates,
+  # not decoration: the nightly lane is the one that catches the lints nightly
+  # clippy introduces before they reach stable, and the MSRV job is the one
+  # that catches a dependency graph drifting past the compiler the crate
+  # claims to support. This PR restores them; it does not relax anything.
+  nightly:
+    name: Test (ubuntu-latest, nightly)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: nightly
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      # --all-targets --all-features: the test, bench and example code is
+      # where the nightly-only lints live.
+      - name: Run clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace --all-features
+
+      - name: Run documentation tests
+        run: cargo test --doc
+
+      - name: Check all crates compile
+        run: cargo check --all-targets
+
+      - name: Run examples
+        # Names must match the [[example]] targets in Cargo.toml.
+        run: |
+          cargo run --example basic
+          cargo run --example chunking
+          cargo run --example embeddings
+          cargo run --example search
+          cargo run --example watcher
+
+  # Restored 2026-12-26 (see the note above).
+  #
+  # The toolchain is derived from `rust-version` in Cargo.toml, so this job
+  # always checks the compiler the crate actually claims to support and the
+  # two can never drift apart. The previous revision of this workflow
+  # hardcoded "1.85.0" while the dependency graph already needed 1.88+, which
+  # is why this job had been failing on every run since 2026-09-29.
+  msrv:
+    name: Check MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read declared MSRV from Cargo.toml
+        id: msrv
+        run: |
+          version="$(sed -nE 's/^rust-version[[:space:]]*=[[:space:]]*"([^"]+)".*/\\1/p' Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "::error::Cargo.toml does not declare rust-version"
+            exit 1
+          fi
+          # `rust-version = "1.91"` means 1.91.0; pin the exact floor so the
+          # job tests the oldest compiler the crate supports.
+          case "$version" in
+            *.*.*) ;;
+            *.*) version="$version.0" ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+
+      - name: Check library compiles with MSRV
+        run: cargo check --all-targets
+
+  # Restored 2026-12-26 (see the note above). Aggregate gate over every CI
+  # job, so a partially green matrix can never be reported as a pass.
+  all-checks:
+    name: All checks passed
+    runs-on: ubuntu-latest
+    needs: [test, lint, nightly, msrv]
+    if: always()
+    steps:
+      - name: Check test matrix
+        run: |
+          if [ "${{ needs.test.result }}" != "success" ]; then
+            echo "::error::Test matrix failed"
+            exit 1
+          fi
+
+      - name: Check lint
+        run: |
+          if [ "${{ needs.lint.result }}" != "success" ]; then
+            echo "::error::Lint failed"
+            exit 1
+          fi
+
+      - name: Check nightly
+        run: |
+          if [ "${{ needs.nightly.result }}" != "success" ]; then
+            echo "::error::Nightly lane failed"
+            exit 1
+          fi
+
+      - name: Check MSRV
+        run: |
+          if [ "${{ needs.msrv.result }}" != "success" ]; then
+            echo "::error::MSRV check failed"
+            exit 1
+          fi
+
+      - name: Success
+        run: echo "::notice::All CI checks passed successfully!"
