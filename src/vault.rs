@@ -444,8 +444,10 @@ impl KnowledgeVault {
             .optional()?;
 
         Ok(blob.map(|b: Vec<u8>| {
-            b.chunks_exact(4)
-                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
                 .collect()
         }))
     }
@@ -587,8 +589,10 @@ impl KnowledgeVault {
                 // Deserialize embedding from little-endian f32 bytes
                 let blob: Vec<u8> = row.get(5)?;
                 let embedding: Vec<f32> = blob
-                    .chunks_exact(4)
-                    .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|chunk| f32::from_le_bytes(*chunk))
                     .collect();
 
                 // Calculate similarity score

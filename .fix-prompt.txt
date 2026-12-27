@@ -1,0 +1,90 @@
+You are fixing the red CI on a Rust repository. Work in the directory /home/proart/kv (a fresh clone of
+SuperInstance/knowledge-vault-rs). You have write access to that directory ONLY.
+
+Two independent problems are causing three failing jobs in .github/workflows/security.yml.
+The CI gate is authoritative: fix the CODE and the WORKFLOW so the gate is correct and passes.
+NEVER weaken a check, NEVER add a `continue-on-error`, NEVER delete a check, NEVER add `#[allow]`,
+and NEVER silence a linter. Do not touch ci.yml. Do not touch any file other than the two named below.
+
+=== FIX 1: the vulnerable dependency ===
+`cargo audit` and `cargo deny check` both fail on exactly one root cause:
+
+  error: 1 vulnerability found!
+  Crate:     libsqlite3-sys
+  Version:   0.38.2
+  ID:        RUSTSEC-2026-0459  (CVE-2026-119375, SQLite < 3.54.0 page-cache leak)
+  Severity:  6.8 (medium)
+  Solution:  Upgrade to >= 0.39.0 (patched)
+  └── rusqlite v0.40.2
+      └── knowledge-vault v0.1.0
+
+libsqlite3-sys 0.39/0.39.1 bundle the patched SQLite and ship with rusqlite 0.41.
+libsqlite3-sys 0.39 declares Rust 1.88; rusqlite 0.41 declares Rust 1.89.
+
+In Cargo.toml:
+  * change  rusqlite = { version = "0.40", features = ["bundled"] }  ->  version = "0.41"
+    (keep the "bundled" feature exactly as it is)
+  * change  rust-version = "1.85"  ->  rust-version = "1.89"
+    (the crate now depends on a dependency that requires 1.89; declaring 1.85 would be a false claim.
+     CI builds on `stable` and `beta`, so this is not a build break.)
+  * change nothing else. Do not touch chrono, tokio, or any other dependency.
+
+=== FIX 2: the TruffleHog job never scans anything ===
+The "Secret Scanning" job fails with:
+
+  ## If BASE == HEAD, exit with error
+  ##[error]BASE and HEAD commits are the same. TruffleHog won't scan anything.
+
+The cause is in .github/workflows/security.yml, in the "Secret Scanning" job. It currently reads:
+
+      - name: TruffleHog Secret Scanning
+        uses: trufflesecurity/trufflehog@main
+        with:
+          path: ./
+          base: ${{ github.event.repository.default_branch }}
+          head: HEAD
+          extra_args: --only-verified
+
+On a `push` event (a push to main) the resolved base is the default branch name and head is HEAD,
+which resolve to the SAME commit, so the action refuses to run and the job fails. On a pull_request
+event it scans the wrong range as well.
+
+The fix is to make base and head event-aware so the job actually scans a real commit range and
+stays green:
+  * For a pull_request event: base = the PR base branch, head = the PR head commit.
+  * For a push event: base = the commit SHA the push started from, head = the pushed commit SHA.
+
+In GitHub Actions expressions the pattern `cond && value_a || value_b` works, e.g.:
+
+          base: ${{ github.event_name == 'pull_request' && github.base_ref || github.event.before }}
+          head: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+
+The checkout step for this job already uses `fetch-depth: 0`, so the `before` SHA is available.
+Keep `path: ./`, `extra_args: --only-verified`, the action ref, and the job name exactly as they are.
+Change only the two `base:`/`head:` lines.
+
+=== VERIFY (this is required, do not skip) ===
+Run these in /home/proart/kv and report the actual output:
+  1. cargo update -j 2        (refresh Cargo.lock so libsqlite3-sys moves to >= 0.39)
+  2. cargo build -j 2 --release
+  3. cargo test -j 2 --release --all-targets
+  4. cargo test -j 2 --release --doc
+  5. cargo fmt --check
+  6. cargo clippy -j 2 --all-targets -- -D warnings
+  7. grep -A3 'name = "libsqlite3-sys"' Cargo.lock   (must show version 0.39.x or 0.41.x, NOT 0.38.2)
+  8. cargo install cargo-deny --version 0.20.2 --locked   then   cargo deny --version 0.20.2 check advisories
+     (if cargo-deny is already installed, just run the check. If the advisories check still fails,
+     report the EXACT remaining advisory id and crate version rather than editing deny.toml to
+     silence it. Do NOT add an [advisories] ignore entry for a real vulnerability.)
+
+Use `-j 2` everywhere and cap test threads; this machine has 15 GiB of RAM and an unbounded
+worker swarm has wedged it before.
+
+=== OUTPUT ===
+Report back, concisely:
+  * the exact diff you made (both files)
+  * the Cargo.lock libsqlite3-sys version after the update
+  * the pass/fail status of each of the 8 verification commands above, with the real output
+  * anything you could NOT fix, and why
+
+Do not push, do not open a pull request, do not commit. Leave the changes in the working tree.

@@ -7,7 +7,9 @@ license = "MIT"
 repository = "https://github.com/SuperInstance/knowledge-vault-rs"
 authors = ["SuperInstance AI Team"]
 description = "Standalone knowledge vault with vector database, embeddings, and RAG"
-rust-version = "1.85"
+# libsqlite3-sys 0.39 (pulled in by rusqlite 0.41) declares Rust 1.88 and
+# rusqlite 0.41 declares Rust 1.89. The previous 1.85 was a false claim.
+rust-version = "1.89"
 
 [dependencies]
 # Async runtime
@@ -30,7 +32,7 @@ async-trait = "0.1"
 # "bundled": compile SQLite from source so Windows runners (no system
 # sqlite3.lib) link successfully. This was the last layer of the windows
 # matrix failure, visible only after the fmt/CRLF layer was fixed.
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 # IDs
 uuid = { version = "1.10", features = ["v4", "serde"] }
