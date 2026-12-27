@@ -9,7 +9,7 @@ use knowledge_vault::KnowledgeVault;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // On-disk SQLite vault. The second argument is the embedding dimensionality
-    // used by the vector side (384 for BGE-micro); it only matters once you
+    // used by the vector side (384 here); it only matters once you
     // insert embeddings (see the `search` example).
     let db = std::env::temp_dir().join("kv-basic-example.db");
     let vault = KnowledgeVault::open(&db, 384)?;

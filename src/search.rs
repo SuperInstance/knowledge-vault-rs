@@ -82,9 +82,14 @@ impl<'a> VectorSearch<'a> {
             query_embedding.len(),
             options.limit
         );
+        if options.threshold.is_nan() || query_embedding.iter().any(|x| !x.is_finite()) {
+            return Err(KnowledgeError::InvalidFormat(
+                "the threshold and the query embedding must be numbers".to_string(),
+            ));
+        }
 
         // Get all documents (with optional filtering)
-        let documents = self.vault.list_documents(1000)?;
+        let documents = self.vault.list_documents(i64::MAX as usize)?;
 
         let mut results = Vec::new();
 
@@ -109,6 +114,14 @@ impl<'a> VectorSearch<'a> {
             for chunk in chunks {
                 // Get embedding for this chunk
                 if let Some(embedding) = self.vault.get_embedding(&chunk.id)? {
+                    if embedding.len() != query_embedding.len() {
+                        return Err(KnowledgeError::EmbeddingError(format!(
+                            "query has {} dimensions, chunk {} has {}",
+                            query_embedding.len(),
+                            chunk.id,
+                            embedding.len()
+                        )));
+                    }
                     let score = cosine_similarity(query_embedding, &embedding);
 
                     if score >= options.threshold {
@@ -169,7 +182,9 @@ impl<'a> VectorSearch<'a> {
             .ok_or_else(|| KnowledgeError::NotFound(format!("Chunk: {}", chunk_id)))?;
 
         // Exclude the reference chunk from results
-        let modified_options = options.clone();
+        // One extra, because the chunk itself is found and then removed.
+        let mut modified_options = options.clone();
+        modified_options.limit = options.limit.saturating_add(1);
 
         let results = self.search(&embedding, &modified_options).await?;
 
@@ -177,6 +192,7 @@ impl<'a> VectorSearch<'a> {
         Ok(results
             .into_iter()
             .filter(|r| r.chunk_id != chunk_id)
+            .take(options.limit)
             .collect())
     }
 }
@@ -220,7 +236,13 @@ impl<'a> HybridSearch<'a> {
         let keyword_results = self.keyword_search(query, options)?;
 
         // Combine scores from both methods
-        let combined_results = self.combine_results(vector_results, keyword_results);
+        if !(self.vector_weight.is_finite() && self.keyword_weight.is_finite()) {
+            return Err(KnowledgeError::InvalidFormat(
+                "search weights must be finite".to_string(),
+            ));
+        }
+        let mut combined_results = self.combine_results(vector_results, keyword_results);
+        combined_results.truncate(options.limit);
 
         Ok(combined_results)
     }
@@ -245,7 +267,7 @@ impl<'a> HybridSearch<'a> {
         }
 
         // Get all documents
-        let documents = self.vector_search.vault.list_documents(1000)?;
+        let documents = self.vector_search.vault.list_documents(i64::MAX as usize)?;
 
         let mut chunk_scores: HashMap<String, f32> = HashMap::new();
         let mut chunk_data: HashMap<String, SearchResult> = HashMap::new();

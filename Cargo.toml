@@ -6,7 +6,7 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/SuperInstance/knowledge-vault-rs"
 authors = ["SuperInstance AI Team"]
-description = "Standalone knowledge vault with vector database, embeddings, and RAG"
+description = "Local document store for RAG: chunking, SQLite storage, cosine and keyword search. Bring your own embedding model."
 rust-version = "1.91"
 
 [dependencies]

@@ -1,14 +1,13 @@
-//! Embedding Generation with BGE-Micro (Hybrid Approach)
+//! Embedding providers and chunking.
 //!
-//! Provides embedding generation using BGE-Micro-v2 model.
-//! Currently uses SHA256 placeholder embeddings (384 dimensions).
-//! Will integrate llama.cpp for real embeddings in future update.
+//! No embedding model is included: [`PlaceholderEmbedder`] hashes the text and
+//! [`LocalEmbedder`] is a stub that reports it cannot load.
 
 use async_trait::async_trait;
 use regex::RegexSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{KnowledgeError, KnowledgeResult};
@@ -89,32 +88,22 @@ pub struct EmbeddingPipeline {
 }
 
 impl EmbeddingPipeline {
-    /// Create a new embedding pipeline
+    /// Load the model at `model_path`. No model is built in yet, so this
+    /// returns an error; use [`Self::with_embedder`] to supply your own.
     pub fn new(model_path: &Path) -> KnowledgeResult<Self> {
-        info!(
-            "Creating embedding pipeline with model at: {:?}",
-            model_path
-        );
-
-        // Try to load real BGE-Micro model, fall back to placeholder
-        let embedder: Arc<dyn EmbeddingProvider> = match LocalEmbedder::load(model_path) {
-            Ok(embedder) => {
-                info!("Using real BGE-Micro model");
-                Arc::new(embedder)
-            }
-            Err(e) => {
-                warn!("Failed to load real embedding model: {}", e);
-                warn!("Using placeholder embeddings (SHA256-based)");
-                Arc::new(PlaceholderEmbedder::new(384))
-            }
-        };
-
-        let chunker = DocumentChunker::default();
-
-        Ok(Self { embedder, chunker })
+        Ok(Self::with_embedder(Arc::new(LocalEmbedder::load(
+            model_path,
+        )?)))
     }
 
-    /// Generate embedding for a single text
+    /// Use the given embedder.
+    pub fn with_embedder(embedder: Arc<dyn EmbeddingProvider>) -> Self {
+        Self {
+            embedder,
+            chunker: DocumentChunker::default(),
+        }
+    }
+
     pub async fn embed(&self, text: &str) -> KnowledgeResult<Vec<f32>> {
         self.embedder.embed(text).await
     }
@@ -320,91 +309,50 @@ impl DocumentChunker {
     fn chunk_markdown(&self, content: &str) -> Vec<Chunk> {
         debug!("Chunking markdown by headings");
 
-        let mut chunks = Vec::new();
-        let lines: Vec<&str> = content.lines().collect();
-        let mut current_chunk = String::new();
+        // Each section runs from a heading line to the next one.
+        let mut sections: Vec<(usize, Vec<String>)> = vec![(0, Vec::new())];
         let mut heading_path: Vec<String> = Vec::new();
-        let mut start_offset = 0;
-        let mut chunk_idx = 0;
-
-        for (line_no, line) in lines.iter().enumerate() {
-            // Check for headings
-            if line.starts_with("#") {
-                // Save previous chunk
-                if !current_chunk.trim().is_empty() {
-                    chunks.push(Chunk {
-                        content: current_chunk.trim().to_string(),
-                        start_offset,
-                        end_offset: content[..content
-                            .lines()
-                            .take(line_no)
-                            .map(|l| l.len() + 1)
-                            .sum::<usize>()]
-                            .len(),
-                        metadata: ChunkMetadata {
-                            heading_path: heading_path.clone(),
-                            chunk_index: chunk_idx,
-                            total_chunks: 0, // Will update at end
-                            ..Default::default()
-                        },
-                    });
-                    chunk_idx += 1;
-                }
-
-                // Extract heading level and text
+        let mut offset = 0;
+        for line in content.split_inclusive('\n') {
+            if line.starts_with('#') {
                 let level = line.chars().take_while(|&c| c == '#').count();
-                let heading_text = line[level..].trim().to_string();
-
-                // Update heading path
-                while heading_path.len() >= level {
-                    heading_path.pop();
-                }
-                heading_path.push(heading_text);
-
-                current_chunk = line.to_string();
-                start_offset = content
-                    .lines()
-                    .take(line_no)
-                    .map(|l| l.len() + 1)
-                    .sum::<usize>();
-            } else {
-                if current_chunk.is_empty() {
-                    start_offset = content
-                        .lines()
-                        .take(line_no)
-                        .map(|l| l.len() + 1)
-                        .sum::<usize>();
-                }
-                current_chunk.push_str(line);
-                current_chunk.push('\n');
+                heading_path.truncate(level - 1);
+                heading_path.push(line[level..].trim().to_string());
+                sections.push((offset, heading_path.clone()));
             }
+            offset += line.len();
         }
 
-        // Don't forget the last chunk
-        if !current_chunk.trim().is_empty() {
-            chunks.push(Chunk {
-                content: current_chunk.trim().to_string(),
-                start_offset,
-                end_offset: content.len(),
+        let ends: Vec<usize> = sections
+            .iter()
+            .skip(1)
+            .map(|s| s.0)
+            .chain([content.len()])
+            .collect();
+        let mut chunks: Vec<Chunk> = sections
+            .into_iter()
+            .zip(ends)
+            .filter(|((start, _), end)| !content[*start..*end].trim().is_empty())
+            .map(|((start, heading_path), end)| Chunk {
+                content: content[start..end].trim().to_string(),
+                start_offset: start,
+                end_offset: end,
                 metadata: ChunkMetadata {
-                    heading_path: heading_path.clone(),
-                    chunk_index: chunk_idx,
-                    total_chunks: chunks.len() + 1,
+                    heading_path,
                     ..Default::default()
                 },
-            });
-        }
+            })
+            .collect();
 
-        // Update total chunks
         let total = chunks.len();
-        for chunk in &mut chunks {
+        for (i, chunk) in chunks.iter_mut().enumerate() {
+            chunk.metadata.chunk_index = i;
             chunk.metadata.total_chunks = total;
         }
 
         chunks
     }
 
-    /// Chunk text using sliding window
     fn chunk_sliding_window(&self, content: &str) -> Vec<Chunk> {
         debug!(
             "Chunking text with sliding window (max_words={}, overlap={})",
@@ -413,51 +361,44 @@ impl DocumentChunker {
 
         let mut chunks = Vec::new();
 
-        // Use unicode segmentation for proper word boundaries
-        let words: Vec<&str> = content.unicode_words().collect();
+        // Byte ranges of the words; chunks are slices of the original text.
+        let words: Vec<(usize, usize)> = content
+            .unicode_word_indices()
+            .map(|(i, w)| (i, i + w.len()))
+            .collect();
 
         if words.is_empty() {
             return chunks;
         }
 
-        let mut start = 0;
-        let mut chunk_idx = 0;
+        let max: usize = self.max_words.max(1);
+        let step = max - self.overlap_words.min(max - 1);
+        let mut start: usize = 0;
 
-        while start < words.len() {
-            let end = (start + self.max_words).min(words.len());
-            let chunk_words = &words[start..end];
-
-            // Find character offsets
-            let chunk_text = chunk_words.join(" ");
-            let start_offset = if start == 0 {
-                0
-            } else {
-                // Find position in original text
-                content.find(words[start]).unwrap_or(0)
-            };
-            let end_offset = start_offset + chunk_text.len();
+        loop {
+            let end = start.saturating_add(max).min(words.len());
+            // Keep the punctuation around the words.
+            let from = if start == 0 { 0 } else { words[start].0 };
+            let to = words.get(end).map_or(content.len(), |w| w.0);
+            let text = content[from..to].trim_end();
 
             chunks.push(Chunk {
-                content: chunk_text,
-                start_offset,
-                end_offset,
+                content: text.to_string(),
+                start_offset: from,
+                end_offset: from + text.len(),
                 metadata: ChunkMetadata {
-                    chunk_index: chunk_idx,
+                    chunk_index: chunks.len(),
                     total_chunks: 0, // Will update at end
                     ..Default::default()
                 },
             });
 
-            // Move window with overlap
-            start = end;
-            if start < words.len() {
-                start = start.saturating_sub(self.overlap_words);
+            if end == words.len() {
+                break;
             }
-
-            chunk_idx += 1;
+            start += step;
         }
 
-        // Update total chunks
         let total = chunks.len();
         for chunk in &mut chunks {
             chunk.metadata.total_chunks = total;
@@ -483,10 +424,9 @@ pub trait EmbeddingProvider: Send + Sync {
     fn model_name(&self) -> &str;
 }
 
-/// BGE-Micro embedding model wrapper
+/// Stub for a local model: loading always fails.
 ///
-/// Attempts to load real BGE-Micro model from disk.
-/// If unavailable, provides clear error message for fallback.
+/// No model format is supported yet.
 pub struct LocalEmbedder {
     _model_path: PathBuf,
     model_name: String,
@@ -494,22 +434,20 @@ pub struct LocalEmbedder {
 }
 
 impl LocalEmbedder {
-    /// Load BGE-Micro model from disk
+    /// Always returns an error; see the type.
     pub fn load(model_path: &Path) -> KnowledgeResult<Self> {
-        info!("Attempting to load BGE-Micro model from: {:?}", model_path);
+        info!("Attempting to load a model from: {:?}", model_path);
 
         // Check if model file exists
         if !model_path.exists() {
             return Err(KnowledgeError::EmbeddingError(format!(
-                "Model file not found: {:?}. Download with: synesis model download bge-micro",
+                "Model file not found: {:?}",
                 model_path
             )));
         }
 
-        // TODO: Integrate llama.cpp when API is stable
-        // For now, return error to trigger fallback to placeholder embeddings
         Err(KnowledgeError::EmbeddingError(
-            "Real embedding model not yet integrated. Using placeholder embeddings.".to_string(),
+            "No embedding model is integrated.".to_string(),
         ))
     }
 }
@@ -578,6 +516,7 @@ impl EmbeddingProvider for PlaceholderEmbedder {
         let semaphore = Arc::new(Semaphore::new(8)); // Max 8 concurrent embeddings
         let mut tasks = Vec::with_capacity(texts.len());
 
+        let dimensions = self.dimensions;
         for &text in texts {
             let semaphore = semaphore.clone();
             let text = text.to_string(); // Clone for the task
@@ -589,7 +528,7 @@ impl EmbeddingProvider for PlaceholderEmbedder {
                     .await
                     .expect("Semaphore should not be closed during normal operation");
                 // Generate embedding (CPU-bound work)
-                generate_placeholder_embedding(&text, 384)
+                generate_placeholder_embedding(&text, dimensions)
             });
 
             tasks.push(task);
@@ -645,7 +584,7 @@ pub fn normalize_embedding(embedding: &mut [f32]) {
 /// Compute cosine similarity between two embeddings
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() {
-        return 0.0;
+        return f32::NAN;
     }
 
     let dot_product: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
@@ -662,7 +601,7 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 /// Compute euclidean distance between two embeddings
 pub fn euclidean_distance(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() {
-        return f32::MAX;
+        return f32::NAN;
     }
 
     a.iter()
@@ -812,7 +751,7 @@ pub fn world() {
 
     #[tokio::test]
     async fn test_embedding_pipeline() {
-        let pipeline = EmbeddingPipeline::new(Path::new("/tmp/model")).unwrap();
+        let pipeline = EmbeddingPipeline::with_embedder(Arc::new(PlaceholderEmbedder::new(384)));
 
         // Test chunking
         let chunks = pipeline.chunk_document("test content here", DocType::Text);
@@ -831,7 +770,7 @@ This is a test document with some content.
 
 It should be chunked properly."#;
 
-        let pipeline = EmbeddingPipeline::new(Path::new("/tmp/model")).unwrap();
+        let pipeline = EmbeddingPipeline::with_embedder(Arc::new(PlaceholderEmbedder::new(384)));
         let results = pipeline
             .chunk_and_embed(content, DocType::Markdown)
             .await

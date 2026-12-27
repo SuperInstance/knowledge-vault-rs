@@ -153,7 +153,8 @@ impl FileWatcher {
                 let entry = entry?;
                 let path = entry.path();
 
-                if path.is_dir() {
+                // Not following links, so a link cycle cannot loop.
+                if entry.file_type()?.is_dir() {
                     // Skip excluded directories
                     if !should_skip_directory(&path, &self.config.exclude_patterns) {
                         stack.push(path);
@@ -233,40 +234,45 @@ impl FileWatcher {
 
             loop {
                 // Process notify events
-                match notify_rx.try_recv() {
-                    Ok(event) => {
-                        for path in event.paths {
-                            if !should_process_path(&path, &config_clone) {
-                                continue;
-                            }
+                let mut closed = false;
+                loop {
+                    match notify_rx.try_recv() {
+                        Ok(event) => {
+                            for path in event.paths {
+                                if !should_process_path(&path, &config_clone) {
+                                    continue;
+                                }
 
-                            match event.kind {
-                                EventKind::Create(_) | EventKind::Modify(_) => {
-                                    pending.insert(path);
+                                match event.kind {
+                                    EventKind::Create(_) | EventKind::Modify(_) => {
+                                        pending.insert(path);
+                                    }
+                                    EventKind::Remove(_) => {
+                                        // Remove from checksums
+                                        checksums.remove(&path);
+                                        // We don't send delete commands for now
+                                        // as we don't have a DeleteFile command
+                                    }
+                                    _ => {}
                                 }
-                                EventKind::Remove(_) => {
-                                    // Remove from checksums
-                                    checksums.remove(&path);
-                                    // We don't send delete commands for now
-                                    // as we don't have a DeleteFile command
-                                }
-                                _ => {}
                             }
                         }
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        info!("Notify channel disconnected, shutting down watcher");
-                        break;
-                    }
-                    Err(_) => {
-                        // No events, continue
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            closed = true;
+                            break;
+                        }
+                        Err(_) => break,
                     }
                 }
+                if closed {
+                    info!("Notify channel disconnected, shutting down watcher");
+                    break;
+                }
 
-                // Debounce: process pending after delay
                 if !pending.is_empty() {
                     tokio::time::sleep(debounce).await;
 
+                    let mut retry = HashSet::new();
                     for path in pending.drain() {
                         // Compute checksum directly (handles file not found)
                         match compute_checksum(&path) {
@@ -284,27 +290,27 @@ impl FileWatcher {
                                 };
 
                                 if changed {
-                                    // Update cache
-                                    if let Some(modified) = modified {
-                                        checksums.insert(
-                                            path.clone(),
-                                            FileChecksum {
-                                                hash: checksum.hash,
-                                                modified_time: modified,
-                                            },
-                                        );
-                                    }
-
-                                    // Send IndexCommand to reindex the file
                                     if let Err(e) =
                                         command_tx.try_send(IndexCommand::IndexFile(path.clone()))
                                     {
+                                        // Not recorded, so the next change is
+                                        // not mistaken for this one.
                                         error!(
                                             "Failed to send index command for {:?}: {}",
                                             path, e
                                         );
+                                        retry.insert(path.clone());
                                     } else {
                                         debug!("Sent index command for changed file: {:?}", path);
+                                        if let Some(modified) = modified {
+                                            checksums.insert(
+                                                path.clone(),
+                                                FileChecksum {
+                                                    hash: checksum.hash,
+                                                    modified_time: modified,
+                                                },
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -314,6 +320,7 @@ impl FileWatcher {
                             }
                         }
                     }
+                    pending.extend(retry);
                 }
 
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -378,11 +385,8 @@ impl FileWatcher {
 /// Check if a path should be processed based on config
 fn should_process_path(path: &Path, config: &WatchConfig) -> bool {
     // Check exclude patterns
-    let path_str = path.to_string_lossy();
-    for pattern in &config.exclude_patterns {
-        if path_str.contains(pattern) {
-            return false;
-        }
+    if has_component(path, &config.exclude_patterns) {
+        return false;
     }
 
     // Check extension filter
@@ -400,15 +404,16 @@ fn should_process_path(path: &Path, config: &WatchConfig) -> bool {
     path.is_file()
 }
 
+/// True if a part of the path is exactly one of the names.
+fn has_component(path: &Path, names: &[String]) -> bool {
+    path.components()
+        .any(|c| names.iter().any(|n| c.as_os_str() == n.as_str()))
+}
+
 /// Check if a directory should be skipped
 fn should_skip_directory(path: &Path, exclude_patterns: &[String]) -> bool {
-    let path_str = path.to_string_lossy();
-
-    // Check exclude patterns
-    for pattern in exclude_patterns {
-        if path_str.contains(pattern) {
-            return true;
-        }
+    if has_component(path, exclude_patterns) {
+        return true;
     }
 
     // Skip hidden directories
