@@ -308,7 +308,7 @@ impl IndexerHandle {
         let doc_id = format!("doc_{}", Uuid::new_v4().simple());
 
         // Create document record (outside lock)
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let document = Document {
             id: doc_id.clone(),
             path: path.map(|p| p.to_string_lossy().to_string()),
@@ -564,7 +564,7 @@ impl<'a, E: EmbeddingProvider> LegacyDocumentIndexer<'a, E> {
         debug!("Created {} chunks", chunk_count);
 
         // Create document record
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let document = Document {
             id: doc_id.clone(),
             path: path.map(|p| p.to_string_lossy().to_string()),

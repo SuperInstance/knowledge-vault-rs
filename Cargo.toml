@@ -38,7 +38,10 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 uuid = { version = "1.10", features = ["v4", "serde"] }
 
 # Time
-chrono = { version = "0.4", features = ["serde"] }
+# chrono is unmaintained (RUSTSEC-2026-0543) with no fixed upgrade;
+# jiff is the successor named by that advisory. Timestamps stay RFC 3339
+# on the wire, so existing rows still load.
+jiff = { version = "0.2", features = ["serde"] }
 
 # File watching
 notify = "8.2"

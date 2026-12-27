@@ -28,9 +28,9 @@ pub struct Document {
     /// Original content size in bytes
     pub size_bytes: u64,
     /// When indexed
-    pub indexed_at: chrono::DateTime<chrono::Utc>,
+    pub indexed_at: jiff::Timestamp,
     /// Last modified
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: jiff::Timestamp,
     /// Additional metadata
     #[serde(default)]
     pub metadata: std::collections::HashMap<String, serde_json::Value>,
@@ -284,8 +284,8 @@ impl KnowledgeVault {
                 doc.content_hash,
                 doc.chunk_count,
                 doc.size_bytes as i64,
-                doc.indexed_at.to_rfc3339(),
-                doc.updated_at.to_rfc3339(),
+                doc.indexed_at.to_string(),
+                doc.updated_at.to_string(),
                 serde_json::to_string(&doc.metadata).unwrap_or_default(),
             ],
         )?;
@@ -309,12 +309,14 @@ impl KnowledgeVault {
                     content_hash: row.get(4)?,
                     chunk_count: row.get(5)?,
                     size_bytes: row.get::<_, i64>(6)? as u64,
-                    indexed_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(7)?)
-                        .map(|dt| dt.with_timezone(&chrono::Utc))
-                        .unwrap_or_else(|_| chrono::Utc::now()),
-                    updated_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(8)?)
-                        .map(|dt| dt.with_timezone(&chrono::Utc))
-                        .unwrap_or_else(|_| chrono::Utc::now()),
+                    indexed_at: row
+                        .get::<_, String>(7)?
+                        .parse::<jiff::Timestamp>()
+                        .unwrap_or_else(|_| jiff::Timestamp::now()),
+                    updated_at: row
+                        .get::<_, String>(8)?
+                        .parse::<jiff::Timestamp>()
+                        .unwrap_or_else(|_| jiff::Timestamp::now()),
                     metadata: serde_json::from_str(&row.get::<_, String>(9)?).unwrap_or_default(),
                 })
             })
@@ -401,7 +403,7 @@ impl KnowledgeVault {
 
         self.conn.execute(
             "INSERT INTO embeddings (chunk_id, embedding, created_at) VALUES (?1, ?2, ?3)",
-            params![chunk_id, blob, chrono::Utc::now().to_rfc3339()],
+            params![chunk_id, blob, jiff::Timestamp::now().to_string()],
         )?;
 
         // Try to insert into VSS table for vector search
@@ -654,7 +656,7 @@ impl KnowledgeVault {
             .unwrap_or("Untitled")
             .to_string();
 
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let size_bytes = content.len() as u64;
 
         let doc = Document {
@@ -691,12 +693,14 @@ impl KnowledgeVault {
                     content_hash: row.get(4)?,
                     chunk_count: row.get(5)?,
                     size_bytes: row.get::<_, i64>(6)? as u64,
-                    indexed_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(7)?)
-                        .map(|dt| dt.with_timezone(&chrono::Utc))
-                        .unwrap_or_else(|_| chrono::Utc::now()),
-                    updated_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(8)?)
-                        .map(|dt| dt.with_timezone(&chrono::Utc))
-                        .unwrap_or_else(|_| chrono::Utc::now()),
+                    indexed_at: row
+                        .get::<_, String>(7)?
+                        .parse::<jiff::Timestamp>()
+                        .unwrap_or_else(|_| jiff::Timestamp::now()),
+                    updated_at: row
+                        .get::<_, String>(8)?
+                        .parse::<jiff::Timestamp>()
+                        .unwrap_or_else(|_| jiff::Timestamp::now()),
                     metadata: serde_json::from_str(&row.get::<_, String>(9)?).unwrap_or_default(),
                 })
             })
@@ -721,12 +725,14 @@ impl KnowledgeVault {
                     content_hash: row.get(4)?,
                     chunk_count: row.get(5)?,
                     size_bytes: row.get::<_, i64>(6)? as u64,
-                    indexed_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(7)?)
-                        .map(|dt| dt.with_timezone(&chrono::Utc))
-                        .unwrap_or_else(|_| chrono::Utc::now()),
-                    updated_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(8)?)
-                        .map(|dt| dt.with_timezone(&chrono::Utc))
-                        .unwrap_or_else(|_| chrono::Utc::now()),
+                    indexed_at: row
+                        .get::<_, String>(7)?
+                        .parse::<jiff::Timestamp>()
+                        .unwrap_or_else(|_| jiff::Timestamp::now()),
+                    updated_at: row
+                        .get::<_, String>(8)?
+                        .parse::<jiff::Timestamp>()
+                        .unwrap_or_else(|_| jiff::Timestamp::now()),
                     metadata: serde_json::from_str(&row.get::<_, String>(9)?).unwrap_or_default(),
                 })
             })?
@@ -815,8 +821,8 @@ mod tests {
             content_hash: "abc123".to_string(),
             chunk_count: 5,
             size_bytes: 1024,
-            indexed_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            indexed_at: jiff::Timestamp::now(),
+            updated_at: jiff::Timestamp::now(),
             metadata: std::collections::HashMap::new(),
         };
 
