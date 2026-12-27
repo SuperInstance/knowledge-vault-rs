@@ -164,8 +164,14 @@ jobs:
         uses: trufflesecurity/trufflehog@main
         with:
           path: ./
-          base: ${{ github.event.repository.default_branch }}
-          head: HEAD
+          # On a push, `github.event.before` is the SHA the push started from
+          # and `github.sha` is the pushed commit. On a pull_request, the PR
+          # base branch and the PR head commit give the range to scan.
+          # The previous values (default branch name + HEAD) resolved to the
+          # SAME commit on a push, so TruffleHog refused to scan anything and
+          # the job failed with "BASE and HEAD commits are the same".
+          base: ${{ github.event_name == 'pull_request' && github.base_ref || github.event.before }}
+          head: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           extra_args: --only-verified
 
   security-report:
