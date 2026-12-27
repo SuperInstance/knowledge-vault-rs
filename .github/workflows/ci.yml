@@ -98,9 +98,9 @@ jobs:
       - name: Read declared MSRV from Cargo.toml
         id: msrv
         run: |
-          version="$(sed -nE 's/^rust-version[[:space:]]*=[[:space:]]*"([^"]+)".*/\\1/p' Cargo.toml)"
-          if [ -z "$version" ]; then
-            echo "::error::Cargo.toml does not declare rust-version"
+          version="$(grep -m1 '^rust-version' Cargo.toml | cut -d'"' -f2)"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+(\.[0-9]+)*$'; then
+            echo "::error::Could not read a valid rust-version from Cargo.toml (got '$version')"
             exit 1
           fi
           # `rust-version = "1.91"` means 1.91.0; pin the exact floor so the
