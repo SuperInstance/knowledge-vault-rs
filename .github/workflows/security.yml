@@ -164,7 +164,14 @@ jobs:
         uses: trufflesecurity/trufflehog@main
         with:
           path: ./
-          base: ${{ github.event.repository.default_branch }}
+          # On a push, `github.event.before` is the commit the push started
+          # from and HEAD is the commit that was pushed. The previous value
+          # (`github.event.repository.default_branch`) resolved to the SAME
+          # commit as HEAD on a push to main, so TruffleHog refused to scan
+          # anything and the job failed with "BASE and HEAD commits are the
+          # same". On a pull request the base branch name is still used, which
+          # is what made that path work.
+          base: ${{ github.event_name == 'pull_request' && github.base_ref || github.event.before }}
           head: HEAD
           extra_args: --only-verified
 
