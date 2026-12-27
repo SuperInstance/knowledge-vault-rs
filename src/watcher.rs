@@ -388,7 +388,7 @@ fn should_process_path(path: &Path, config: &WatchConfig) -> bool {
     // Check extension filter
     if let Some(extensions) = &config.extensions {
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            if !extensions.contains(&ext.to_string()) {
+            if !extensions.iter().any(|extension| extension.as_str() == ext) {
                 return false;
             }
         } else {
@@ -528,9 +528,9 @@ mod tests {
 
         // Check default extensions
         let extensions = config.extensions.unwrap();
-        assert!(extensions.contains(&"rs".to_string()));
-        assert!(extensions.contains(&"py".to_string()));
-        assert!(extensions.contains(&"md".to_string()));
+        assert!(extensions.iter().any(|extension| extension == "rs"));
+        assert!(extensions.iter().any(|extension| extension == "py"));
+        assert!(extensions.iter().any(|extension| extension == "md"));
     }
 
     #[test]
