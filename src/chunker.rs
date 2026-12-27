@@ -115,7 +115,7 @@ impl Chunker {
                         .map(|c| c.end_offset - current_chunk.len() as u64)
                         .unwrap_or(0);
                 } else {
-                    current_chunk = String::new();
+                    current_chunk.clear();
                     current_start = chunks.last().map(|c| c.end_offset).unwrap_or(0);
                 }
             }
@@ -163,7 +163,7 @@ impl Chunker {
                         .map(|c| c.end_offset - current_chunk.len() as u64)
                         .unwrap_or(0);
                 } else {
-                    current_chunk = String::new();
+                    current_chunk.clear();
                     current_start = chunks.last().map(|c| c.end_offset).unwrap_or(0);
                 }
             }

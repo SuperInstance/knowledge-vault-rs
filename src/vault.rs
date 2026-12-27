@@ -6,9 +6,35 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, UtcOffset};
 use tracing::{debug, info, instrument, warn};
 
 use crate::{KnowledgeError, KnowledgeResult};
+
+/// Current UTC timestamp.
+///
+/// `chrono` was removed from this crate because it is unmaintained
+/// (RUSTSEC-2026-0543, no fixed release available), so timestamp handling
+/// moved to `time`, which is MIT OR Apache-2.0.
+pub(crate) fn utc_now() -> OffsetDateTime {
+    OffsetDateTime::now_utc()
+}
+
+/// Parse an RFC 3339 timestamp, normalising any offset to UTC.
+///
+/// A value that cannot be parsed falls back to the current time, so a single
+/// malformed row never fails the whole query.
+pub(crate) fn parse_rfc3339_utc(raw: &str) -> OffsetDateTime {
+    OffsetDateTime::parse(raw, &Rfc3339)
+        .map(|dt| dt.to_offset(UtcOffset::UTC))
+        .unwrap_or_else(|_| utc_now())
+}
+
+/// Render a timestamp as an RFC 3339 string for storage.
+pub(crate) fn format_rfc3339(dt: OffsetDateTime) -> String {
+    dt.format(&Rfc3339).unwrap_or_else(|_| dt.to_string())
+}
 
 /// A document in the knowledge vault
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,9 +54,9 @@ pub struct Document {
     /// Original content size in bytes
     pub size_bytes: u64,
     /// When indexed
-    pub indexed_at: chrono::DateTime<chrono::Utc>,
+    pub indexed_at: OffsetDateTime,
     /// Last modified
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: OffsetDateTime,
     /// Additional metadata
     #[serde(default)]
     pub metadata: std::collections::HashMap<String, serde_json::Value>,
@@ -284,8 +310,8 @@ impl KnowledgeVault {
                 doc.content_hash,
                 doc.chunk_count,
                 doc.size_bytes as i64,
-                doc.indexed_at.to_rfc3339(),
-                doc.updated_at.to_rfc3339(),
+                format_rfc3339(doc.indexed_at),
+                format_rfc3339(doc.updated_at),
                 serde_json::to_string(&doc.metadata).unwrap_or_default(),
             ],
         )?;
@@ -309,12 +335,8 @@ impl KnowledgeVault {
                     content_hash: row.get(4)?,
                     chunk_count: row.get(5)?,
                     size_bytes: row.get::<_, i64>(6)? as u64,
-                    indexed_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(7)?)
-                        .map(|dt| dt.with_timezone(&chrono::Utc))
-                        .unwrap_or_else(|_| chrono::Utc::now()),
-                    updated_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(8)?)
-                        .map(|dt| dt.with_timezone(&chrono::Utc))
-                        .unwrap_or_else(|_| chrono::Utc::now()),
+                    indexed_at: parse_rfc3339_utc(&row.get::<_, String>(7)?),
+                    updated_at: parse_rfc3339_utc(&row.get::<_, String>(8)?),
                     metadata: serde_json::from_str(&row.get::<_, String>(9)?).unwrap_or_default(),
                 })
             })
@@ -401,7 +423,7 @@ impl KnowledgeVault {
 
         self.conn.execute(
             "INSERT INTO embeddings (chunk_id, embedding, created_at) VALUES (?1, ?2, ?3)",
-            params![chunk_id, blob, chrono::Utc::now().to_rfc3339()],
+            params![chunk_id, blob, format_rfc3339(utc_now())],
         )?;
 
         // Try to insert into VSS table for vector search
@@ -444,8 +466,10 @@ impl KnowledgeVault {
             .optional()?;
 
         Ok(blob.map(|b: Vec<u8>| {
-            b.chunks_exact(4)
-                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
                 .collect()
         }))
     }
@@ -587,8 +611,10 @@ impl KnowledgeVault {
                 // Deserialize embedding from little-endian f32 bytes
                 let blob: Vec<u8> = row.get(5)?;
                 let embedding: Vec<f32> = blob
-                    .chunks_exact(4)
-                    .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|chunk| f32::from_le_bytes(*chunk))
                     .collect();
 
                 // Calculate similarity score
@@ -650,7 +676,7 @@ impl KnowledgeVault {
             .unwrap_or("Untitled")
             .to_string();
 
-        let now = chrono::Utc::now();
+        let now = utc_now();
         let size_bytes = content.len() as u64;
 
         let doc = Document {
@@ -687,12 +713,8 @@ impl KnowledgeVault {
                     content_hash: row.get(4)?,
                     chunk_count: row.get(5)?,
                     size_bytes: row.get::<_, i64>(6)? as u64,
-                    indexed_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(7)?)
-                        .map(|dt| dt.with_timezone(&chrono::Utc))
-                        .unwrap_or_else(|_| chrono::Utc::now()),
-                    updated_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(8)?)
-                        .map(|dt| dt.with_timezone(&chrono::Utc))
-                        .unwrap_or_else(|_| chrono::Utc::now()),
+                    indexed_at: parse_rfc3339_utc(&row.get::<_, String>(7)?),
+                    updated_at: parse_rfc3339_utc(&row.get::<_, String>(8)?),
                     metadata: serde_json::from_str(&row.get::<_, String>(9)?).unwrap_or_default(),
                 })
             })
@@ -717,12 +739,8 @@ impl KnowledgeVault {
                     content_hash: row.get(4)?,
                     chunk_count: row.get(5)?,
                     size_bytes: row.get::<_, i64>(6)? as u64,
-                    indexed_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(7)?)
-                        .map(|dt| dt.with_timezone(&chrono::Utc))
-                        .unwrap_or_else(|_| chrono::Utc::now()),
-                    updated_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(8)?)
-                        .map(|dt| dt.with_timezone(&chrono::Utc))
-                        .unwrap_or_else(|_| chrono::Utc::now()),
+                    indexed_at: parse_rfc3339_utc(&row.get::<_, String>(7)?),
+                    updated_at: parse_rfc3339_utc(&row.get::<_, String>(8)?),
                     metadata: serde_json::from_str(&row.get::<_, String>(9)?).unwrap_or_default(),
                 })
             })?
@@ -785,6 +803,29 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn test_timestamp_round_trip_and_legacy_chrono_format() {
+        // `chrono` wrote timestamps as RFC 3339 with an explicit `+00:00`
+        // offset. Rows written before the switch to `time` must still parse.
+        let legacy = parse_rfc3339_utc("2026-01-02T03:04:05.678901234+00:00");
+        assert_eq!(legacy.offset(), UtcOffset::UTC);
+        assert_eq!(legacy.year(), 2026);
+
+        // A `Z`-suffixed timestamp denotes the same instant.
+        assert_eq!(parse_rfc3339_utc("2026-01-02T03:04:05.678901234Z"), legacy);
+
+        // A non-UTC offset is normalised to UTC.
+        let shifted = parse_rfc3339_utc("2026-01-02T08:04:05.678901234+05:00");
+        assert_eq!(shifted.offset(), UtcOffset::UTC);
+        assert_eq!(shifted, legacy);
+
+        // Rendering produces valid RFC 3339 and preserves the instant.
+        let now = utc_now();
+        let rendered = format_rfc3339(now);
+        assert!(rendered.ends_with('Z'), "not RFC 3339: {rendered}");
+        assert_eq!(parse_rfc3339_utc(&rendered), now);
+    }
+
+    #[test]
     fn test_vault_creation() {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test.db");
@@ -811,8 +852,8 @@ mod tests {
             content_hash: "abc123".to_string(),
             chunk_count: 5,
             size_bytes: 1024,
-            indexed_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            indexed_at: utc_now(),
+            updated_at: utc_now(),
             metadata: std::collections::HashMap::new(),
         };
 

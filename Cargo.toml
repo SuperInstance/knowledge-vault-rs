@@ -1,13 +1,13 @@
 [workspace]
 [package]
 name = "knowledge-vault"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/SuperInstance/knowledge-vault-rs"
 authors = ["SuperInstance AI Team"]
 description = "Standalone knowledge vault with vector database, embeddings, and RAG"
-rust-version = "1.85"
+rust-version = "1.91"
 
 [dependencies]
 # Async runtime
@@ -30,13 +30,17 @@ async-trait = "0.1"
 # "bundled": compile SQLite from source so Windows runners (no system
 # sqlite3.lib) link successfully. This was the last layer of the windows
 # matrix failure, visible only after the fmt/CRLF layer was fixed.
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # IDs
 uuid = { version = "1.10", features = ["v4", "serde"] }
 
 # Time
-chrono = { version = "0.4", features = ["serde"] }
+# `chrono` was replaced by `time`: chrono is unmaintained (RUSTSEC-2026-0543,
+# "no fixed upgrade is available"), so the dependency had to be swapped out
+# rather than upgraded. `time` is MIT OR Apache-2.0 and provides the same
+# RFC 3339 timestamp handling.
+time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
 
 # File watching
 notify = "8.2"
