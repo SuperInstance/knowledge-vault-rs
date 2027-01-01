@@ -5,7 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0] - 2026-12-26
+## [0.2.0]
+
+### Fixed
+
+- Indexing a changed file replaces its document; it failed on the unique path before. The replacement is all or nothing.
+- The chunker no longer drops a short last chunk, loses sentence punctuation or grows chunks without limit. Chunks are exact slices of the text. `chunk_size` is now a maximum.
+- Word-window chunking no longer loops for ever when the overlap is not smaller than the window; CRLF Markdown no longer panics.
+- `IndexerHandle::shutdown` reaches the task.
+- **Breaking:** `EmbeddingPipeline::new` returns an error when no model can be loaded, instead of using hash vectors as if they were embeddings. Use `with_embedder`.
+- Wrong-sized or non-finite embeddings and queries are errors. `cosine_similarity` and `euclidean_distance` of unequal lengths are NaN.
+- Searches cover every document, not the newest 1,000. `find_similar` and hybrid search respect `limit`.
+- The watcher excludes whole path parts, not substrings, and does not forget a change it could not queue.
+- Removed the SQLite-VSS code path, which was never loaded.
 
 ### Changed
 

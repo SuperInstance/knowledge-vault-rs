@@ -144,6 +144,12 @@ impl KnowledgeVault {
     pub fn open(path: &Path, embedding_dimensions: u32) -> KnowledgeResult<Self> {
         info!("Opening knowledge vault at {:?}", path);
 
+        if embedding_dimensions == 0 || embedding_dimensions > 10000 {
+            return Err(KnowledgeError::InvalidFormat(format!(
+                "Embedding dimensions must be between 1 and 10000, got {embedding_dimensions}"
+            )));
+        }
+
         // Ensure directory exists
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -234,15 +240,6 @@ impl KnowledgeVault {
 
         // Attempt to create VSS virtual table for vector similarity search
         // This requires sqlite-vss extension to be loaded
-        if let Err(e) = self.create_vss_table() {
-            debug!(
-                "VSS table creation failed (extension may not be loaded): {}",
-                e
-            );
-            debug!("Falling back to basic embedding storage without vector search");
-        }
-
-        // Indexes
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(content_hash)",
             [],
@@ -260,34 +257,30 @@ impl KnowledgeVault {
         Ok(())
     }
 
-    /// Create VSS virtual table for vector similarity search
-    fn create_vss_table(&self) -> KnowledgeResult<()> {
-        // Validate embedding dimensions are within reasonable bounds
-        if self.embedding_dimensions == 0 || self.embedding_dimensions > 10000 {
-            return Err(KnowledgeError::InvalidFormat(format!(
-                "Embedding dimensions must be between 1 and 10000, got {}",
-                self.embedding_dimensions
+    /// Run `change` as one transaction: all of it happens, or none.
+    pub(crate) fn atomically<T>(
+        &self,
+        change: impl FnOnce(&Self) -> KnowledgeResult<T>,
+    ) -> KnowledgeResult<T> {
+        let tx = self.conn.unchecked_transaction()?;
+        let value = change(self)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    fn check_embedding(&self, embedding: &[f32]) -> KnowledgeResult<()> {
+        if embedding.len() != self.embedding_dimensions as usize
+            || !embedding.iter().all(|x| x.is_finite())
+        {
+            return Err(KnowledgeError::EmbeddingError(format!(
+                "expected {} finite values, got {} values",
+                self.embedding_dimensions,
+                embedding.len()
             )));
         }
-
-        // Create VSS virtual table for approximate nearest neighbor search
-        // vss0 requires explicit chunk_id column for joins
-        self.conn.execute(
-            &format!(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS vss_chunks USING vss0(vss_chunk_id TEXT PRIMARY KEY, embedding({}))",
-                self.embedding_dimensions
-            ),
-            [],
-        )?;
-
-        debug!(
-            "VSS virtual table created with {} dimensions",
-            self.embedding_dimensions
-        );
         Ok(())
     }
 
-    /// Insert a document
     #[instrument(skip(self, doc))]
     pub fn insert_document(&self, doc: &Document) -> KnowledgeResult<()> {
         self.conn.execute(
@@ -419,6 +412,7 @@ impl KnowledgeVault {
 
     /// Insert an embedding
     pub fn insert_embedding(&self, chunk_id: &str, embedding: &[f32]) -> KnowledgeResult<()> {
+        self.check_embedding(embedding)?;
         let blob: Vec<u8> = embedding.iter().flat_map(|f| f.to_le_bytes()).collect();
 
         self.conn.execute(
@@ -428,29 +422,6 @@ impl KnowledgeVault {
 
         // Try to insert into VSS table for vector search
         // Format embedding as vss_debug format: "[0.1,0.2,0.3,...]"
-        let embedding_str = {
-            let mut s = String::from("[");
-            for (i, f) in embedding.iter().enumerate() {
-                if i > 0 {
-                    s.push(',');
-                }
-                s.push_str(&f.to_string());
-            }
-            s.push(']');
-            s
-        };
-
-        // Insert into VSS table for fast vector search
-        if let Err(e) = self.conn.execute(
-            "INSERT INTO vss_chunks (vss_chunk_id, embedding) VALUES (?1, ?2)",
-            params![chunk_id, embedding_str],
-        ) {
-            warn!(
-                "Failed to insert into VSS table: {}. Vector search may be limited to cosine similarity fallback.",
-                e
-            );
-        }
-
         Ok(())
     }
 
@@ -482,108 +453,10 @@ impl KnowledgeVault {
         top_k: usize,
     ) -> KnowledgeResult<Vec<ChunkResult>> {
         debug!("Searching for top {} similar chunks", top_k);
-
-        // Try VSS-based search first
-        if let Ok(results) = self.search_vss(query_embedding, top_k) {
-            return Ok(results);
-        }
-
-        // Fallback to simple cosine similarity search
-        debug!("VSS search unavailable, using manual cosine similarity");
+        self.check_embedding(query_embedding)?;
         self.search_cosine(query_embedding, top_k)
     }
 
-    /// Search using VSS virtual table (fast approximate nearest neighbor)
-    fn search_vss(
-        &self,
-        query_embedding: &[f32],
-        top_k: usize,
-    ) -> KnowledgeResult<Vec<ChunkResult>> {
-        // Format query embedding more efficiently
-        let query_str = {
-            let mut s = String::from("[");
-            for (i, f) in query_embedding.iter().enumerate() {
-                if i > 0 {
-                    s.push(',');
-                }
-                s.push_str(&f.to_string());
-            }
-            s.push(']');
-            s
-        };
-
-        let sql = r#"
-            SELECT
-                c.id,
-                c.document_id,
-                c.content,
-                d.title,
-                d.path,
-                vss.distance
-            FROM vss_chunks
-            JOIN chunks c ON vss_chunks.vss_chunk_id = c.id
-            JOIN documents d ON c.document_id = d.id
-            WHERE vss_chunks.embedding MATCH vss_search(?1)
-            ORDER BY vss.distance
-            LIMIT ?2
-        "#;
-
-        let mut stmt = self.conn.prepare(sql)?;
-
-        let results = stmt
-            .query_map(params![query_str, top_k as i64], |row| {
-                Ok(ChunkResult {
-                    chunk_id: row.get(0)?,
-                    document_id: row.get(1)?,
-                    content: row.get(2)?,
-                    document_title: row.get(3)?,
-                    document_path: Some(row.get(4)?),
-                    score: 1.0 - row.get::<_, f64>(5)? as f32, // Convert distance to similarity
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(results)
-    }
-
-    /// Fallback: Manual cosine similarity search
-    ///
-    /// # When To Use
-    ///
-    /// This function is called when **VSS extension is not available**.
-    /// It's a fallback that implements semantic search manually.
-    ///
-    /// # Performance Characteristics
-    ///
-    /// **⚠️ WARNING**: This method loads **ALL embeddings into memory**.
-    ///
-    /// ### Time Complexity
-    /// - **Query**: O(n * d) where:
-    ///   - n = total number of embeddings in database
-    ///   - d = embedding dimension (e.g., 384 for BGE-Micro)
-    /// - **Sorting**: O(n log n) for top-k selection
-    ///
-    /// ### Space Complexity
-    /// - **Memory**: O(n * d * 4) bytes (all embeddings loaded as f32)
-    ///   - Example: 10k embeddings × 384 dims × 4 bytes = ~15 MB
-    ///   - Example: 100k embeddings × 384 dims × 4 bytes = ~150 MB
-    ///
-    /// ### Benchmarks
-    /// - **1,000 chunks**: ~10ms
-    /// - **10,000 chunks**: ~100ms
-    /// - **100,000 chunks**: ~1-2s (becomes slow)
-    ///
-    /// # Recommendations
-    ///
-    /// ✅ **Suitable for**:
-    /// - Small datasets (<10k chunks)
-    /// - Development/testing
-    /// - Systems without VSS extension
-    ///
-    /// ❌ **NOT suitable for**:
-    /// - Large datasets (>10k chunks)
-    /// - Production systems
-    /// - Low-memory environments
     fn search_cosine(
         &self,
         query_embedding: &[f32],
@@ -661,15 +534,15 @@ impl KnowledgeVault {
         let hash = hex::encode(hasher.finalize());
 
         // Check if document already exists
-        if let Ok(Some(existing)) = self.get_document_by_path(path) {
-            if existing.content_hash == hash {
+        let existing = self.get_document_by_path(path)?;
+        if let Some(doc) = &existing {
+            if doc.content_hash == hash {
                 debug!("Document unchanged: {}", path);
-                return Ok(existing.id);
+                return Ok(doc.id.clone());
             }
         }
 
-        // Create new document
-        let id = Uuid::new_v4().to_string();
+        let id = existing.map_or_else(|| Uuid::new_v4().to_string(), |d| d.id);
         let title = Path::new(path)
             .file_name()
             .and_then(|n| n.to_str())
@@ -692,13 +565,17 @@ impl KnowledgeVault {
             metadata: std::collections::HashMap::new(),
         };
 
-        self.insert_document(&doc)?;
+        // Chunks of the old content are stale, so they go with it.
+        self.atomically(|v| {
+            v.delete_document(&doc.id)?;
+            v.insert_document(&doc)
+        })?;
 
         Ok(id)
     }
 
     /// Get document by path
-    fn get_document_by_path(&self, path: &str) -> KnowledgeResult<Option<Document>> {
+    pub(crate) fn get_document_by_path(&self, path: &str) -> KnowledgeResult<Option<Document>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, path, title, doc_type, content_hash, chunk_count, size_bytes, indexed_at, updated_at, metadata FROM documents WHERE path = ?1"
         )?;

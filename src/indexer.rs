@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex};
-use tracing::{debug, info, instrument, warn};
+use tracing::{info, instrument, warn};
 use uuid::Uuid;
 
 use crate::chunker::{detect_document_type, ChunkOptions, Chunker};
@@ -96,9 +96,11 @@ impl DocumentIndexer {
         embedder: Arc<Mutex<E>>,
         config: IndexerConfig,
     ) -> (Self, IndexerHandle) {
-        let (command_tx, command_rx) = mpsc::channel(config.channel_buffer);
+        let (command_tx, command_rx) = mpsc::channel(config.channel_buffer.clamp(1, 1 << 20));
 
-        let handle = IndexerHandle::spawn(vault, embedder, command_rx, config.clone());
+        // Weak, so that dropping every indexer still ends the task.
+        let shutdown_tx = command_tx.downgrade();
+        let handle = IndexerHandle::spawn(vault, embedder, command_rx, shutdown_tx, config.clone());
 
         let indexer = Self { command_tx, config };
 
@@ -152,7 +154,7 @@ impl DocumentIndexer {
 /// When dropped, it will shutdown the task gracefully.
 pub struct IndexerHandle {
     task: tokio::task::JoinHandle<()>,
-    shutdown_tx: mpsc::Sender<IndexCommand>,
+    shutdown_tx: mpsc::WeakSender<IndexCommand>,
 }
 
 impl IndexerHandle {
@@ -161,6 +163,7 @@ impl IndexerHandle {
         vault: Arc<Mutex<KnowledgeVault>>,
         embedder: Arc<Mutex<E>>,
         mut command_rx: mpsc::Receiver<IndexCommand>,
+        shutdown_tx: mpsc::WeakSender<IndexCommand>,
         config: IndexerConfig,
     ) -> Self {
         let task = tokio::spawn(async move {
@@ -224,8 +227,6 @@ impl IndexerHandle {
         });
 
         // Create a channel for sending shutdown command
-        let (shutdown_tx, _) = mpsc::channel(1);
-
         Self { task, shutdown_tx }
     }
 
@@ -275,99 +276,38 @@ impl IndexerHandle {
         path: Option<&Path>,
     ) -> KnowledgeResult<IndexResult> {
         let start = std::time::Instant::now();
-
-        // Calculate content hash (outside lock)
-        let content_hash = calculate_hash(content);
-
-        // Check for duplicates (lock held briefly)
-        let should_skip = if config.skip_duplicates {
-            let vault_guard = vault.lock().await;
-            vault_guard.has_document_hash(&content_hash)?
-        } else {
-            false
-        };
-
-        if should_skip {
-            info!("Document already indexed with same content hash: {}", title);
-            return Ok(IndexResult {
-                document_id: String::new(),
-                chunk_count: 0,
-                updated: false,
-                indexing_time_ms: start.elapsed().as_millis() as u64,
-            });
-        }
-
-        // Chunk the content (outside lock)
         let chunker = Chunker::with_options(config.chunk_options.clone());
         let chunks = chunker.chunk(content)?;
-        let chunk_count = chunks.len() as u32;
+        let skip = config.skip_duplicates;
 
-        debug!("Created {} chunks", chunk_count);
-
-        // Generate document ID (outside lock)
-        let doc_id = format!("doc_{}", Uuid::new_v4().simple());
-
-        // Create document record (outside lock)
-        let now = utc_now();
-        let document = Document {
-            id: doc_id.clone(),
-            path: path.map(|p| p.to_string_lossy().to_string()),
-            title: title.to_string(),
-            doc_type: doc_type.to_string(),
-            content_hash,
-            chunk_count,
-            size_bytes: content.len() as u64,
-            indexed_at: now,
-            updated_at: now,
-            metadata: std::collections::HashMap::new(),
+        // Embed before touching the vault, so a failure changes nothing.
+        if skip && unchanged(&*vault.lock().await, &calculate_hash(content), path)?.is_some() {
+            return Ok(skipped(start));
+        }
+        let embeddings = {
+            let embedder_guard = embedder.lock().await;
+            let mut all = Vec::with_capacity(chunks.len());
+            for chunk in &chunks {
+                all.push(embedder_guard.embed(&chunk.content).await?);
+            }
+            all
         };
 
-        // Save document and chunks (lock held during database writes)
-        {
-            let vault_guard = vault.lock().await;
-            let embedder_guard = embedder.lock().await;
-
-            vault_guard.insert_document(&document)?;
-
-            // Process chunks
-            for (i, chunk) in chunks.iter().enumerate() {
-                let chunk_id = format!("chunk_{}_{}", doc_id, i);
-
-                // Save chunk
-                vault_guard.insert_chunk(
-                    &chunk_id,
-                    &doc_id,
-                    i as u32,
-                    &chunk.content,
-                    chunk.start_offset,
-                    chunk.end_offset,
-                    chunk.token_count,
-                )?;
-
-                // Generate and save embedding
-                // Note: This is still synchronous for now
-                // In the future, this could be batched
-                let embedding = embedder_guard.embed(&chunk.content).await?;
-                vault_guard.insert_embedding(&chunk_id, &embedding)?;
-            }
-        }
-
-        info!(
-            "Indexed document {} with {} chunks in {}ms",
-            doc_id,
-            chunk_count,
-            start.elapsed().as_millis()
-        );
-
-        Ok(IndexResult {
-            document_id: doc_id,
-            chunk_count,
-            updated: false,
-            indexing_time_ms: start.elapsed().as_millis() as u64,
-        })
+        let vault_guard = vault.lock().await;
+        store(
+            &vault_guard,
+            Prepared {
+                content,
+                title,
+                doc_type,
+                path,
+                chunks,
+                embeddings,
+            },
+            start,
+        )
     }
 
-    /// Index a directory recursively
     async fn do_index_directory<E: EmbeddingProvider>(
         vault: &Arc<Mutex<KnowledgeVault>>,
         embedder: &Arc<Mutex<E>>,
@@ -390,7 +330,7 @@ impl IndexerHandle {
             while let Some(entry) = entries.next_entry().await? {
                 let path = entry.path();
 
-                if path.is_dir() {
+                if entry.file_type().await?.is_dir() {
                     // Skip hidden directories
                     if !path
                         .file_name()
@@ -445,13 +385,10 @@ impl IndexerHandle {
         if let Some(ref path_str) = doc.path {
             let path = Path::new(path_str);
             if path.exists() {
-                // Delete existing document
-                {
-                    let vault_guard = vault.lock().await;
-                    vault_guard.delete_document(document_id)?;
-                }
-                // Reindex
-                return Self::do_index_file(vault, embedder, config, path).await;
+                // Indexing the path again replaces the document.
+                let mut again = config.clone();
+                again.skip_duplicates = false;
+                return Self::do_index_file(vault, embedder, &again, path).await;
             }
         }
 
@@ -460,13 +397,22 @@ impl IndexerHandle {
         ))
     }
 
-    /// Shutdown the indexer gracefully
-    pub async fn shutdown(self) {
-        // Send shutdown command
-        let _ = self.shutdown_tx.send(IndexCommand::Shutdown).await;
-
-        // Wait for task to finish (with timeout)
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.task).await;
+    /// Finish the commands already queued, then stop. After 5 seconds the
+    /// task is aborted and the rest of the queue is not processed.
+    pub async fn shutdown(mut self) {
+        let stop = async {
+            if let Some(tx) = self.shutdown_tx.upgrade() {
+                let _ = tx.send(IndexCommand::Shutdown).await;
+            }
+            let _ = (&mut self.task).await;
+        };
+        if tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .is_err()
+        {
+            warn!("Indexer did not stop in time; queued work is dropped");
+            self.task.abort();
+        }
     }
 }
 
@@ -540,83 +486,32 @@ impl<'a, E: EmbeddingProvider> LegacyDocumentIndexer<'a, E> {
     ) -> KnowledgeResult<IndexResult> {
         let start = std::time::Instant::now();
 
-        // Calculate content hash
-        let content_hash = calculate_hash(content);
-
-        // Check for duplicates
-        if self.skip_duplicates && self.vault.has_document_hash(&content_hash)? {
-            info!("Document already indexed with same content hash");
-            return Ok(IndexResult {
-                document_id: String::new(),
-                chunk_count: 0,
-                updated: false,
-                indexing_time_ms: start.elapsed().as_millis() as u64,
-            });
+        if self.skip_duplicates && unchanged(self.vault, &calculate_hash(content), path)?.is_some()
+        {
+            info!("Document already indexed with same content");
+            return Ok(skipped(start));
         }
 
-        // Generate document ID
-        let doc_id = format!("doc_{}", Uuid::new_v4().simple());
-
-        // Chunk the content
         let chunks = self.chunker.chunk(content)?;
-        let chunk_count = chunks.len() as u32;
-
-        debug!("Created {} chunks", chunk_count);
-
-        // Create document record
-        let now = utc_now();
-        let document = Document {
-            id: doc_id.clone(),
-            path: path.map(|p| p.to_string_lossy().to_string()),
-            title: title.to_string(),
-            doc_type: doc_type.to_string(),
-            content_hash,
-            chunk_count,
-            size_bytes: content.len() as u64,
-            indexed_at: now,
-            updated_at: now,
-            metadata: std::collections::HashMap::new(),
-        };
-
-        // Save document
-        self.vault.insert_document(&document)?;
-
-        // Process chunks
-        for (i, chunk) in chunks.iter().enumerate() {
-            let chunk_id = format!("chunk_{}_{}", doc_id, i);
-
-            // Save chunk
-            self.vault.insert_chunk(
-                &chunk_id,
-                &doc_id,
-                i as u32,
-                &chunk.content,
-                chunk.start_offset,
-                chunk.end_offset,
-                chunk.token_count,
-            )?;
-
-            // Generate and save embedding
-            let embedding = self.embedder.embed(&chunk.content).await?;
-            self.vault.insert_embedding(&chunk_id, &embedding)?;
+        let mut embeddings = Vec::with_capacity(chunks.len());
+        for chunk in &chunks {
+            embeddings.push(self.embedder.embed(&chunk.content).await?);
         }
 
-        info!(
-            "Indexed document {} with {} chunks in {}ms",
-            doc_id,
-            chunk_count,
-            start.elapsed().as_millis()
-        );
-
-        Ok(IndexResult {
-            document_id: doc_id,
-            chunk_count,
-            updated: false,
-            indexing_time_ms: start.elapsed().as_millis() as u64,
-        })
+        store(
+            self.vault,
+            Prepared {
+                content,
+                title,
+                doc_type,
+                path,
+                chunks,
+                embeddings,
+            },
+            start,
+        )
     }
 
-    /// Index multiple files
     pub async fn index_files(&self, paths: &[&Path]) -> KnowledgeResult<Vec<IndexResult>> {
         let mut results = Vec::with_capacity(paths.len());
 
@@ -651,7 +546,7 @@ impl<'a, E: EmbeddingProvider> LegacyDocumentIndexer<'a, E> {
             while let Some(entry) = entries.next_entry().await? {
                 let path = entry.path();
 
-                if path.is_dir() {
+                if entry.file_type().await?.is_dir() {
                     // Skip hidden directories
                     if !path
                         .file_name()
@@ -699,10 +594,13 @@ impl<'a, E: EmbeddingProvider> LegacyDocumentIndexer<'a, E> {
         if let Some(path) = &doc.path {
             let path = Path::new(path);
             if path.exists() {
-                // Delete existing document
-                self.vault.delete_document(document_id)?;
-                // Reindex
-                return self.index_file(path).await;
+                let again = LegacyDocumentIndexer {
+                    vault: self.vault,
+                    embedder: self.embedder,
+                    chunker: Chunker::with_options(self.chunker.options().clone()),
+                    skip_duplicates: false,
+                };
+                return again.index_file(path).await;
             }
         }
 
@@ -713,6 +611,97 @@ impl<'a, E: EmbeddingProvider> LegacyDocumentIndexer<'a, E> {
 }
 
 /// Calculate SHA256 hash of content
+/// The id of the document that already holds this content: at this path, or,
+/// for content without a path, anywhere.
+fn unchanged(
+    vault: &KnowledgeVault,
+    hash: &str,
+    path: Option<&Path>,
+) -> KnowledgeResult<Option<()>> {
+    let same = match path {
+        Some(p) => vault
+            .get_document_by_path(&p.to_string_lossy())?
+            .is_some_and(|d| d.content_hash == hash),
+        None => vault.has_document_hash(hash)?,
+    };
+    Ok(same.then_some(()))
+}
+
+fn skipped(start: std::time::Instant) -> IndexResult {
+    IndexResult {
+        document_id: String::new(),
+        chunk_count: 0,
+        updated: false,
+        indexing_time_ms: start.elapsed().as_millis() as u64,
+    }
+}
+
+struct Prepared<'a> {
+    content: &'a str,
+    title: &'a str,
+    doc_type: &'a str,
+    path: Option<&'a Path>,
+    chunks: Vec<crate::chunker::Chunk>,
+    embeddings: Vec<Vec<f32>>,
+}
+
+/// Write a document, replacing any document at the same path, all or nothing.
+fn store(
+    vault: &KnowledgeVault,
+    new: Prepared<'_>,
+    start: std::time::Instant,
+) -> KnowledgeResult<IndexResult> {
+    let path = new.path.map(|p| p.to_string_lossy().to_string());
+    let chunk_count = new.chunks.len() as u32;
+    vault.atomically(|vault| {
+        let old = match &path {
+            Some(p) => vault.get_document_by_path(p)?,
+            None => None,
+        };
+        let updated = old.is_some();
+        let now = utc_now();
+        let (doc_id, indexed_at) = match old {
+            Some(d) => {
+                vault.delete_document(&d.id)?;
+                (d.id, d.indexed_at)
+            }
+            None => (format!("doc_{}", Uuid::new_v4().simple()), now),
+        };
+        vault.insert_document(&Document {
+            id: doc_id.clone(),
+            path: path.clone(),
+            title: new.title.to_string(),
+            doc_type: new.doc_type.to_string(),
+            content_hash: calculate_hash(new.content),
+            chunk_count,
+            size_bytes: new.content.len() as u64,
+            indexed_at,
+            updated_at: now,
+            metadata: std::collections::HashMap::new(),
+        })?;
+        for (i, (chunk, embedding)) in new.chunks.iter().zip(&new.embeddings).enumerate() {
+            let chunk_id = format!("chunk_{}_{}", doc_id, i);
+            vault.insert_chunk(
+                &chunk_id,
+                &doc_id,
+                i as u32,
+                &chunk.content,
+                chunk.start_offset,
+                chunk.end_offset,
+                chunk.token_count,
+            )?;
+            vault.insert_embedding(&chunk_id, embedding)?;
+        }
+        info!("Indexed document {} with {} chunks", doc_id, chunk_count);
+        Ok(IndexResult {
+            document_id: doc_id,
+            chunk_count,
+            updated,
+            indexing_time_ms: start.elapsed().as_millis() as u64,
+        })
+    })
+}
+
 fn calculate_hash(content: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());

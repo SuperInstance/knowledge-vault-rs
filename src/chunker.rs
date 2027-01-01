@@ -68,185 +68,99 @@ impl Chunker {
         Self { options }
     }
 
-    /// Chunk a document
+    pub(crate) fn options(&self) -> &ChunkOptions {
+        &self.options
+    }
+
+    /// Chunk a document.
+    ///
+    /// Each chunk is an exact slice of `text` (trimmed), at most
+    /// `chunk_size * 4` bytes (never less than 4), and together they cover all
+    /// of it. A chunk ends at a paragraph, sentence or word boundary when there
+    /// is one. `min_chunk_size` and the overlap are each at most half the size.
     #[instrument(skip(self, text))]
     pub fn chunk(&self, text: &str) -> KnowledgeResult<Vec<Chunk>> {
         debug!("Chunking {} characters", text.len());
 
-        if text.is_empty() {
-            return Ok(vec![]);
-        }
+        let max = (self.options.chunk_size.max(1) as usize).saturating_mul(4);
+        let half = max / 2;
+        let overlap = (self.options.chunk_overlap as usize)
+            .saturating_mul(4)
+            .min(half);
+        let min = (self.options.min_chunk_size as usize)
+            .saturating_mul(4)
+            .min(half);
 
-        let chunks = if self.options.respect_paragraphs {
-            self.chunk_by_paragraphs(text)
-        } else if self.options.respect_sentences {
-            self.chunk_by_sentences(text)
-        } else {
-            self.chunk_by_size(text)
-        };
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        while start < text.len() {
+            let end = self.cut(text, start, max, min.max(overlap));
+            let slice = &text[start..end];
+            let content = slice.trim();
+            if !content.is_empty() {
+                let offset = start + (slice.len() - slice.trim_start().len());
+                chunks.push(Chunk {
+                    content: content.to_string(),
+                    start_offset: offset as u64,
+                    end_offset: (offset + content.len()) as u64,
+                    token_count: estimate_tokens(content),
+                    index: chunks.len() as u32,
+                });
+            }
+            if end == text.len() {
+                break;
+            }
+            let back = next_boundary(text, end - overlap.min(end - start));
+            // Begin the overlap at a word, and always move forward.
+            let word = text[back..end]
+                .find(char::is_whitespace)
+                .map_or(back, |i| back + i);
+            start = if overlap > 0 && word > start && word < end {
+                word
+            } else {
+                end
+            };
+        }
 
         debug!("Created {} chunks", chunks.len());
         Ok(chunks)
     }
 
-    /// Chunk by paragraphs first, then by size
-    fn chunk_by_paragraphs(&self, text: &str) -> Vec<Chunk> {
-        let mut chunks = Vec::new();
-        let mut current_chunk = String::new();
-        let mut current_start: u64 = 0;
-        let mut chunk_index: u32 = 0;
-
-        for paragraph in text.split("\n\n") {
-            let para_tokens = estimate_tokens(paragraph);
-
-            // If adding this paragraph exceeds chunk size, save current and start new
-            if !current_chunk.is_empty()
-                && estimate_tokens(&current_chunk) + para_tokens > self.options.chunk_size
-            {
-                chunks.push(self.create_chunk(&current_chunk, current_start, chunk_index));
-                chunk_index += 1;
-
-                // Handle overlap
-                if self.options.chunk_overlap > 0 {
-                    let overlap_text = self.get_overlap_text(&current_chunk);
-                    current_chunk = overlap_text;
-                    current_start = chunks
-                        .last()
-                        .map(|c| c.end_offset - current_chunk.len() as u64)
-                        .unwrap_or(0);
-                } else {
-                    current_chunk.clear();
-                    current_start = chunks.last().map(|c| c.end_offset).unwrap_or(0);
-                }
-            }
-
-            // Add paragraph to current chunk
-            if !current_chunk.is_empty() {
-                current_chunk.push_str("\n\n");
-            }
-            current_chunk.push_str(paragraph);
+    /// Where the chunk that begins at `start` ends.
+    fn cut(&self, text: &str, start: usize, max: usize, min: usize) -> usize {
+        if text.len() - start <= max {
+            return text.len();
         }
-
-        // Don't forget the last chunk
-        // If we have no chunks yet, always create one even if small
-        // Otherwise, only create if it meets min_chunk_size
-        if !current_chunk.is_empty()
-            && (chunks.is_empty() || estimate_tokens(&current_chunk) >= self.options.min_chunk_size)
-        {
-            chunks.push(self.create_chunk(&current_chunk, current_start, chunk_index));
+        let mut limit = start + max;
+        while !text.is_char_boundary(limit) {
+            limit -= 1;
         }
-
-        chunks
-    }
-
-    /// Chunk by sentences
-    fn chunk_by_sentences(&self, text: &str) -> Vec<Chunk> {
-        let mut chunks = Vec::new();
-        let mut current_chunk = String::new();
-        let mut current_start: u64 = 0;
-        let mut chunk_index: u32 = 0;
-
-        for sentence in split_sentences(text) {
-            let sentence_tokens = estimate_tokens(sentence);
-
-            if !current_chunk.is_empty()
-                && estimate_tokens(&current_chunk) + sentence_tokens > self.options.chunk_size
-            {
-                chunks.push(self.create_chunk(&current_chunk, current_start, chunk_index));
-                chunk_index += 1;
-
-                if self.options.chunk_overlap > 0 {
-                    let overlap_text = self.get_overlap_text(&current_chunk);
-                    current_chunk = overlap_text;
-                    current_start = chunks
-                        .last()
-                        .map(|c| c.end_offset - current_chunk.len() as u64)
-                        .unwrap_or(0);
-                } else {
-                    current_chunk.clear();
-                    current_start = chunks.last().map(|c| c.end_offset).unwrap_or(0);
-                }
-            }
-
-            if !current_chunk.is_empty() {
-                current_chunk.push(' ');
-            }
-            current_chunk.push_str(sentence);
+        if limit <= start {
+            return next_boundary(text, start + max);
         }
-
-        // Same logic as paragraph chunking
-        if !current_chunk.is_empty()
-            && (chunks.is_empty() || estimate_tokens(&current_chunk) >= self.options.min_chunk_size)
-        {
-            chunks.push(self.create_chunk(&current_chunk, current_start, chunk_index));
-        }
-
-        chunks
-    }
-
-    /// Simple size-based chunking
-    fn chunk_by_size(&self, text: &str) -> Vec<Chunk> {
-        let mut chunks = Vec::new();
-        let chars: Vec<char> = text.chars().collect();
-        let chunk_chars = self.options.chunk_size as usize * 4; // ~4 chars per token
-        let overlap_chars = self.options.chunk_overlap as usize * 4;
-
-        let mut start = 0;
-        let mut chunk_index = 0;
-
-        while start < chars.len() {
-            let end = (start + chunk_chars).min(chars.len());
-            let content: String = chars[start..end].iter().collect();
-
-            chunks.push(self.create_chunk(&content, start as u64, chunk_index));
-            chunk_index += 1;
-
-            start = if end == chars.len() {
-                end
-            } else {
-                end - overlap_chars
-            };
-        }
-
-        chunks
-    }
-
-    /// Create a chunk from content
-    fn create_chunk(&self, content: &str, start_offset: u64, index: u32) -> Chunk {
-        let content = content.trim().to_string();
-        let token_count = estimate_tokens(&content);
-
-        Chunk {
-            end_offset: start_offset + content.len() as u64,
-            start_offset,
-            content,
-            token_count,
-            index,
-        }
-    }
-
-    /// Get overlap text from the end of a chunk
-    fn get_overlap_text(&self, chunk: &str) -> String {
-        let target_tokens = self.options.chunk_overlap;
-        let sentences: Vec<&str> = split_sentences(chunk).collect();
-
-        let mut overlap = String::new();
-        let mut tokens = 0;
-
-        for sentence in sentences.into_iter().rev() {
-            let sentence_tokens = estimate_tokens(sentence);
-            if tokens + sentence_tokens > target_tokens && !overlap.is_empty() {
-                break;
-            }
-            overlap = if overlap.is_empty() {
-                sentence.to_string()
-            } else {
-                format!("{} {}", sentence, overlap)
-            };
-            tokens += sentence_tokens;
-        }
-
-        overlap
+        let window = &text[start..limit];
+        let long_enough = |end: &usize| *end > min;
+        let paragraph = || window.rfind("\n\n").map(|i| i + 2).filter(long_enough);
+        let sentence = || {
+            window
+                .char_indices()
+                .rev()
+                .find(|&(i, c)| {
+                    matches!(c, '.' | '!' | '?')
+                        && text[start + i + 1..].starts_with(char::is_whitespace)
+                })
+                .map(|(i, _)| i + 1)
+                .filter(long_enough)
+        };
+        let word = || window.rfind(char::is_whitespace).filter(long_enough);
+        let found = self
+            .options
+            .respect_paragraphs
+            .then(paragraph)
+            .flatten()
+            .or_else(|| self.options.respect_sentences.then(sentence).flatten())
+            .or_else(word);
+        found.map_or(limit, |end| start + end)
     }
 }
 
@@ -254,6 +168,14 @@ impl Default for Chunker {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The first character boundary at or after `at`.
+fn next_boundary(text: &str, mut at: usize) -> usize {
+    while at < text.len() && !text.is_char_boundary(at) {
+        at += 1;
+    }
+    at.min(text.len())
 }
 
 /// Estimate token count (rough approximation: ~4 chars per token for English)
@@ -264,13 +186,6 @@ pub fn estimate_tokens(text: &str) -> u32 {
     }
     // Use saturating conversion to avoid overflow for very large strings
     u32::try_from(tokens).unwrap_or(u32::MAX)
-}
-
-/// Split text into sentences (simple implementation)
-fn split_sentences(text: &str) -> impl Iterator<Item = &str> {
-    text.split(['.', '!', '?'])
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
 }
 
 /// Determine document type from file extension
@@ -348,5 +263,44 @@ mod tests {
         let chunks = chunker.chunk("Hello world.").unwrap();
         // Should still create a chunk even if small
         assert!(!chunks.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod coverage {
+    use super::*;
+
+    /// Random texts and options, checked byte by byte.
+    #[test]
+    fn every_character_is_in_some_chunk_and_none_is_too_long() {
+        let mut seed = 3u64;
+        let mut rand = move |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        let pieces = ["a", "word", " ", ". ", "!", "\n\n", "é", "日本", "🦀", "\n"];
+        for _ in 0..2000 {
+            let text: String = (0..rand(80))
+                .map(|_| pieces[rand(pieces.len() as u64) as usize])
+                .collect();
+            let options = ChunkOptions {
+                chunk_size: rand(8) as u32,
+                chunk_overlap: rand(12) as u32,
+                min_chunk_size: rand(12) as u32,
+                respect_sentences: rand(2) == 0,
+                respect_paragraphs: rand(2) == 0,
+            };
+            let max = (options.chunk_size.max(1) * 4) as usize;
+            let mut covered = vec![false; text.len()];
+            for c in Chunker::with_options(options.clone()).chunk(&text).unwrap() {
+                let range = c.start_offset as usize..c.end_offset as usize;
+                assert_eq!(&text[range.clone()], c.content, "{text:?} {options:?}");
+                assert!(c.content.len() <= max, "{text:?} {options:?}");
+                covered[range].fill(true);
+            }
+            for (i, ch) in text.char_indices() {
+                assert!(covered[i] || ch.is_whitespace(), "{i} {text:?} {options:?}");
+            }
+        }
     }
 }
