@@ -43,7 +43,7 @@ uuid = { version = "1.10", features = ["v4", "serde"] }
 time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
 
 # File watching
-notify = "8.2"
+notify = "9.0"
 
 # Crypto for content hashing
 sha2 = "0.11"
